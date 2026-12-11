@@ -44,12 +44,7 @@ def create_app() -> FastAPI:
     store.seed_reference(duties, TypeCatalog.builtin().rows(), yard.peer_rows())
     catalog = TypeCatalog.from_rows(store.list_types())
     issuer = HmacSessionIssuer(settings.hmac_secret, settings.token_ttl)
-    pipeline = Dispatcher(
-        store,
-        yard,
-        catalog,
-        backlog_timeout_seconds=settings.backlog_timeout_seconds,
-    )
+    pipeline = Dispatcher(store, yard, catalog)
     if settings.demo and store.count_inbox() == 0:
         for batch in demo_batches():
             pipeline.ingest(badge="grid01", **batch)

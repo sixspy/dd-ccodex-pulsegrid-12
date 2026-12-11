@@ -12,11 +12,6 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _stamp_fine() -> str:
-    # 积压最老帧锚点需要亚秒精度，避免短时限下整秒截断造成边界抖动。
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
 @dataclass
 class WindowDecision:
     ok: bool
@@ -86,29 +81,17 @@ class PeerSlot:
     holder: str = ""
     last_seen: str = ""
     dirty: bool = False
-    # PG-BACK-12：当前未确认积压队列最老一帧的入队时刻（UTC 戳）。
-    oldest_pending_at: str = ""
-    # 本次积压清空的来源（S_ACK / STARTDT / STOPDT / OPERATOR），供片段收口。
-    last_clear: str = ""
-    # 仅本次批处理内累计的 BACKLOG_TIMEOUT 改道帧数（不入库，由片段计数落账）。
-    timeout_diverted: int = 0
 
     def _touch(self) -> None:
         self.last_seen = _stamp()
         self.dirty = True
 
-    def _mark_backlog_started(self, was_empty: bool) -> None:
-        if was_empty and not self.oldest_pending_at:
-            self.oldest_pending_at = _stamp_fine()
-
     def accept_i(self, ns: int, nr: int, badge: str) -> WindowDecision:
         if self.holder and badge and self.holder != badge and self.window.unacked > 0:
             return WindowDecision(False, "DUAL_MASTER", f"工牌{self.holder}仍占着未确认窗口")
-        was_empty = self.window.unacked == 0
         decision = self.window.observe_i(ns, nr)
         if not decision.ok:
             return decision
-        self._mark_backlog_started(was_empty)
         if badge:
             self.holder = badge
         self.i_frames += 1
@@ -117,36 +100,20 @@ class PeerSlot:
 
     def note_s(self, nr: int) -> WindowDecision:
         decision = self.window.observe_s(nr)
-        # S 帧 N(R) 确认后未确认积压排空，积压时限锚点清除。
-        self.oldest_pending_at = ""
-        self.last_clear = "S_ACK"
         self.s_frames += 1
         self._touch()
         return decision
 
     def note_u(self, uname: str) -> WindowDecision:
         decision = self.window.observe_u(uname)
-        if uname in {"STARTDT_ACT", "STARTDT_CON"}:
-            # 链路重新启动传输，旧的未确认积压不再作为在队积压计时。
-            self.window.unacked = 0
-            self.oldest_pending_at = ""
-            self.last_clear = "STARTDT"
+        if uname.startswith("STARTDT"):
             self.u_startdt += 1
-        elif uname in {"STOPDT_ACT", "STOPDT_CON"}:
-            self.oldest_pending_at = ""
-            self.last_clear = "STOPDT"
+        elif uname.startswith("STOPDT"):
             self.u_stopdt += 1
-        elif uname in {"TESTFR_ACT", "TESTFR_CON"}:
+        elif uname.startswith("TESTFR"):
             self.u_testfr += 1
         self._touch()
         return decision
-
-    def mark_cleared(self, reason: str = "OPERATOR") -> None:
-        """值班员手动清积压：排空计数与时限锚点，但不补发、不升正式。"""
-        self.window.unacked = 0
-        self.oldest_pending_at = ""
-        self.last_clear = reason
-        self._touch()
 
     def to_row(self) -> dict:
         snap = self.window.snapshot()
@@ -167,7 +134,6 @@ class PeerSlot:
             "holder_badge": self.holder,
             "last_seen": self.last_seen,
             "window_state": snap["phase"],
-            "oldest_pending_at": self.oldest_pending_at,
         }
 
     @classmethod
@@ -180,7 +146,6 @@ class PeerSlot:
             k_max=int(row["k_max"]),
             w_max=int(row["w_max"]),
         )
-        keys = row.keys() if hasattr(row, "keys") else []
         return cls(
             common_addr=int(row["common_addr"]),
             peer_name=str(row["peer_name"]),
@@ -192,7 +157,6 @@ class PeerSlot:
             i_frames=int(row["i_frames"]),
             holder=str(row["holder_badge"] or ""),
             last_seen=str(row["last_seen"] or ""),
-            oldest_pending_at=str(row["oldest_pending_at"] or "") if "oldest_pending_at" in keys else "",
         )
 
     @classmethod

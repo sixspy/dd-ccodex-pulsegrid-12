@@ -76,22 +76,7 @@ CREATE TABLE IF NOT EXISTS link_counters (
     i_frames INTEGER NOT NULL,
     holder_badge TEXT NOT NULL,
     last_seen TEXT NOT NULL,
-    window_state TEXT NOT NULL,
-    oldest_pending_at TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS backlog_episode (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    common_addr INTEGER NOT NULL,
-    started_at TEXT NOT NULL,
-    crossed_at TEXT NOT NULL DEFAULT '',
-    threshold_seconds INTEGER NOT NULL DEFAULT 120,
-    peak_unacked INTEGER NOT NULL DEFAULT 0,
-    diverted_frames INTEGER NOT NULL DEFAULT 0,
-    source TEXT NOT NULL DEFAULT 'POLICY',
-    opened_by TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'OPEN',
-    cleared_at TEXT NOT NULL DEFAULT '',
-    cleared_by TEXT NOT NULL DEFAULT ''
+    window_state TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS type_catalog (
     type_id INTEGER PRIMARY KEY,
@@ -106,13 +91,7 @@ CREATE TABLE IF NOT EXISTS type_catalog (
 CREATE INDEX IF NOT EXISTS idx_inbox_batch ON apdu_inbox(batch_no);
 CREATE INDEX IF NOT EXISTS idx_tel_bay ON telemetry_ledger(bay_code, common_addr);
 CREATE INDEX IF NOT EXISTS idx_quar_reason ON quarantine_lane(reason_code);
-CREATE INDEX IF NOT EXISTS idx_episode_open ON backlog_episode(common_addr, status);
 """
-
-# 旧库补列：CREATE TABLE IF NOT EXISTS 不会改已存在的表。
-_LINK_COUNTER_COLUMNS = {
-    "oldest_pending_at": "TEXT NOT NULL DEFAULT ''",
-}
 
 
 def utc_stamp() -> str:
@@ -126,10 +105,9 @@ class SqliteStore:
 
     def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+        conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 30000")
         self._conn = conn
 
     def close(self) -> None:
@@ -145,15 +123,7 @@ class SqliteStore:
 
     def ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
-        self._migrate_link_columns()
         self.conn.commit()
-
-    def _migrate_link_columns(self) -> None:
-        """给旧版 link_counters 补 PG-BACK-12 所需列（幂等）。"""
-        existing = {row["name"] for row in self.conn.execute("PRAGMA table_info(link_counters)")}
-        for name, decl in _LINK_COUNTER_COLUMNS.items():
-            if name not in existing:
-                self.conn.execute(f"ALTER TABLE link_counters ADD COLUMN {name} {decl}")
 
     def _count(self, table: str) -> int:
         allowed = {
@@ -162,7 +132,6 @@ class SqliteStore:
             "telemetry_ledger",
             "quarantine_lane",
             "link_counters",
-            "backlog_episode",
             "type_catalog",
         }
         if table not in allowed:
@@ -331,8 +300,8 @@ class SqliteStore:
             INSERT INTO link_counters (
                 common_addr, peer_name, expected_ns, unacked, last_nr, phase,
                 k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
-                holder_badge, last_seen, window_state, oldest_pending_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                holder_badge, last_seen, window_state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(common_addr) DO UPDATE SET
                 peer_name = excluded.peer_name,
                 expected_ns = excluded.expected_ns,
@@ -348,8 +317,7 @@ class SqliteStore:
                 i_frames = excluded.i_frames,
                 holder_badge = excluded.holder_badge,
                 last_seen = excluded.last_seen,
-                window_state = excluded.window_state,
-                oldest_pending_at = excluded.oldest_pending_at
+                window_state = excluded.window_state
             """,
             (
                 row["common_addr"],
@@ -368,97 +336,8 @@ class SqliteStore:
                 row["holder_badge"],
                 row["last_seen"],
                 row["window_state"],
-                row.get("oldest_pending_at", "") or "",
             ),
         )
-
-    def list_open_episodes(self) -> dict[int, dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM backlog_episode WHERE status = 'OPEN' ORDER BY id"
-        ).fetchall()
-        return {int(row["common_addr"]): dict(row) for row in rows}
-
-    def get_open_episode(self, common_addr: int) -> dict | None:
-        row = self.conn.execute(
-            "SELECT * FROM backlog_episode WHERE common_addr = ? AND status = 'OPEN' ORDER BY id DESC LIMIT 1",
-            (common_addr,),
-        ).fetchone()
-        return dict(row) if row else None
-
-    def open_backlog_episode(
-        self,
-        common_addr: int,
-        *,
-        threshold_seconds: int,
-        started_at: str,
-        crossed_at: str,
-        peak_unacked: int,
-        source: str = "POLICY",
-        opened_by: str = "",
-    ) -> int:
-        existing = self.get_open_episode(common_addr)
-        if existing is not None:
-            self.conn.execute(
-                """
-                UPDATE backlog_episode
-                SET peak_unacked = MAX(peak_unacked, ?),
-                    threshold_seconds = ?
-                WHERE id = ?
-                """,
-                (int(peak_unacked), int(threshold_seconds), int(existing["id"])),
-            )
-            return int(existing["id"])
-        cur = self.conn.execute(
-            """
-            INSERT INTO backlog_episode (
-                common_addr, started_at, crossed_at, threshold_seconds, peak_unacked,
-                diverted_frames, source, opened_by, status
-            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'OPEN')
-            """,
-            (
-                common_addr,
-                started_at,
-                crossed_at or started_at,
-                int(threshold_seconds),
-                int(peak_unacked),
-                source,
-                opened_by,
-            ),
-        )
-        return int(cur.lastrowid)
-
-    def bump_episode_diverted(self, common_addr: int, count: int) -> None:
-        count = int(count)
-        if count <= 0:
-            return
-        self.conn.execute(
-            """
-            UPDATE backlog_episode SET diverted_frames = diverted_frames + ?
-            WHERE common_addr = ? AND status = 'OPEN'
-            """,
-            (count, common_addr),
-        )
-
-    def close_backlog_episode(self, common_addr: int, cleared_by: str) -> None:
-        self.conn.execute(
-            """
-            UPDATE backlog_episode
-            SET status = 'CLEARED', cleared_at = ?, cleared_by = ?
-            WHERE common_addr = ? AND status = 'OPEN'
-            """,
-            (utc_stamp(), cleared_by or "DRAINED", common_addr),
-        )
-
-    def table_counts(self) -> dict[str, int]:
-        return {
-            "duty_ops": self._count("duty_ops"),
-            "apdu_inbox": self._count("apdu_inbox"),
-            "telemetry_ledger": self._count("telemetry_ledger"),
-            "quarantine_lane": self._count("quarantine_lane"),
-            "link_counters": self._count("link_counters"),
-            "backlog_episode": self._count("backlog_episode"),
-            "type_catalog": self._count("type_catalog"),
-        }
 
     @contextmanager
     def transaction(self):
