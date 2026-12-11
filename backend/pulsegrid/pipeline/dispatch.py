@@ -1,4 +1,11 @@
-"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。"""
+"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。
+
+积压窗超时拍定甲路径（硬熔断）：半截帧粘连把解码积压窗顶超当班时限的
+瞬间入口硬熔断，齐套灯熄灭，超限新帧即刻丢弃且不建缓冲草稿，遥测册停增
+直至源流自然回落（S 帧或 STOPDT 清账）。全程不建溢流隔离缓冲，不与乙
+路径混用。入册临界区全程持锁，两路超时积压流同时冲击入册口也不会两边
+都写出正式行。
+"""
 
 from __future__ import annotations
 
@@ -7,7 +14,7 @@ from pulsegrid.asdu.decode import AsduView, decode_asdu
 from pulsegrid.asdu.measurand import ENGINEERING_TYPES
 from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.link.apci import parse_apci
-from pulsegrid.link.seq_window import PeerSlot
+from pulsegrid.link.seq_window import PeerSlot, utc_now, utc_stamp
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
 from pulsegrid.pipeline.reasons import explain
 from pulsegrid.pipeline.verdict import FrameVerdict
@@ -31,25 +38,30 @@ def _blend_limit(point: Point, type_id: int, numeric: float | None, quality: str
 
 
 class Dispatcher:
-    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog):
+    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog, backlog_timeout_s: int = 300):
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        self.backlog_timeout_s = max(1, int(backlog_timeout_s))
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
         slices = self._slices(hex_body)
-        slots = self._load_slots()
-        verdicts = self._walk(slices, slots, badge, note)
+        with self.store.lock:
+            slots = self._load_slots()
+            self._sweep_timeouts(slots)
+            verdicts = self._walk(slices, slots, badge, note)
         return {"frames": [item.to_dict() for item in verdicts]}
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
         slices = self._slices(hex_body)
-        with self.store.transaction():
+        with self.store.lock, self.store.transaction():
             slots = self._load_slots()
+            self._sweep_timeouts(slots)
             verdicts = self._walk(slices, slots, badge, note)
             inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
             ledger_rows = 0
             quarantine_rows = 0
+            dropped_rows = 0
             for item in verdicts:
                 if item.disposition == "ledger":
                     for obj in item.objects:
@@ -88,6 +100,8 @@ class Dispatcher:
                         }
                     )
                     quarantine_rows += 1
+                elif item.disposition == "dropped":
+                    dropped_rows += 1
             for slot in slots.values():
                 if slot.dirty:
                     self.store.save_link(slot.to_row())
@@ -97,8 +111,19 @@ class Dispatcher:
             "frame_count": len(verdicts),
             "ledger_rows": ledger_rows,
             "quarantine_rows": quarantine_rows,
+            "dropped_rows": dropped_rows,
             "frames": [item.to_dict() for item in verdicts],
         }
+
+    def _sweep_timeouts(self, slots: dict[int, PeerSlot]) -> None:
+        """积压挂账超当班时限的通道，入口即刻硬熔断。"""
+        now = utc_now()
+        stamp = utc_stamp()
+        for slot in slots.values():
+            if slot.breaker_open:
+                continue
+            if slot.window.timed_out(now, self.backlog_timeout_s):
+                slot.trip_breaker(stamp)
 
     def _slices(self, hex_body: str) -> list[FrameSlice]:
         buf = parse_hex(hex_body)
@@ -135,12 +160,17 @@ class Dispatcher:
         verdicts: list[FrameVerdict] = []
         for index, piece in enumerate(slices):
             hx = piece.raw.hex()
-            if piece.garbage:
-                verdicts.append(self._bad(index, hx, "BAD", "APCI_START", "出现无法对齐的字节"))
-                continue
-            if piece.broken:
-                detail = "声明长度超出剩余缓冲" if piece.declared is not None else "长度字节缺失"
-                verdicts.append(self._bad(index, hx, "BAD", "APCI_LEN", detail))
+            if piece.garbage or piece.broken:
+                if piece.garbage:
+                    code, detail = "APCI_START", "出现无法对齐的字节"
+                else:
+                    code = "APCI_LEN"
+                    detail = "声明长度超出剩余缓冲" if piece.declared is not None else "长度字节缺失"
+                dropped = self._drop_if_broken(slots, self._pick_ca(hinted, focus), index, hx, "BAD")
+                if dropped is not None:
+                    verdicts.append(dropped)
+                    continue
+                verdicts.append(self._bad(index, hx, "BAD", code, detail))
                 continue
             apci = parse_apci(piece.raw)
             if apci.error:
@@ -157,6 +187,23 @@ class Dispatcher:
                 focus = focus_ca
             verdicts.append(verdict)
         return verdicts
+
+    def _drop_if_broken(self, slots: dict[int, PeerSlot], common_addr: int, index: int, hx: str, kind: str) -> FrameVerdict | None:
+        """通道已熔断则入口直接丢弃，不建缓冲草稿，只拨丢弃计数。"""
+        slot = slots.get(common_addr)
+        if slot is None or not slot.breaker_open:
+            return None
+        slot.note_discarded()
+        return FrameVerdict(
+            index=index,
+            kind=kind,
+            disposition="dropped",
+            summary=explain("BACKLOG_TIMEOUT", f"公共地址{common_addr}"),
+            reason_code="BACKLOG_TIMEOUT",
+            reason_text=explain("BACKLOG_TIMEOUT", f"公共地址{common_addr}"),
+            common_addr=common_addr,
+            hex_slice=hx,
+        )
 
     def _pick_ca(self, hinted: int | None, focus: int | None) -> int:
         if hinted is not None:
@@ -187,6 +234,10 @@ class Dispatcher:
         if not apci.asdu:
             return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr), None
         view = decode_asdu(apci.asdu, self.catalog)
+        dropped = self._drop_if_broken(slots, view.common_addr, index, hx, "I")
+        if dropped is not None:
+            dropped.ns, dropped.nr = apci.ns, apci.nr
+            return dropped, view.common_addr or None
         if view.error_code:
             return self._from_view(index, hx, view, "quarantine", view.error_code, view.error_text, apci.ns, apci.nr), view.common_addr or None
         if not cot_fits(view.direction, view.cot):

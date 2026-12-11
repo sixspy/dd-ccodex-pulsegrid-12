@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from pulsegrid.http.deps import get_principal
+from pulsegrid.link.backlog_board import enrich_board
+from pulsegrid.link.seq_window import utc_now
 from pulsegrid.pipeline.hexbody import HexSyntax
 from pulsegrid.security.hmac_session import Principal
 
@@ -26,7 +28,13 @@ class IngestBody(BaseModel):
 @router.get("/yard")
 def yard(request: Request, principal: Principal = Depends(get_principal)) -> dict:
     del principal
-    return request.app.state.yard.to_tree()
+    tree = request.app.state.yard.to_tree()
+    settings = request.app.state.settings
+    board = enrich_board(request.app.state.store.list_link_board(), utc_now(), settings.backlog_timeout_s)
+    lights = {int(row["common_addr"]): row["light"] for row in board}
+    for station in tree["stations"]:
+        station["light"] = lights.get(int(station["common_addr"]), "灰")
+    return tree
 
 
 @router.get("/inbox")

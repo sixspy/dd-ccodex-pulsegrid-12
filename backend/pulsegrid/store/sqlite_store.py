@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,7 +77,11 @@ CREATE TABLE IF NOT EXISTS link_counters (
     i_frames INTEGER NOT NULL,
     holder_badge TEXT NOT NULL,
     last_seen TEXT NOT NULL,
-    window_state TEXT NOT NULL
+    window_state TEXT NOT NULL,
+    backlog_since TEXT NOT NULL DEFAULT '',
+    breaker_state TEXT NOT NULL DEFAULT '闭合',
+    breaker_since TEXT NOT NULL DEFAULT '',
+    discarded INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS type_catalog (
     type_id INTEGER PRIMARY KEY,
@@ -102,12 +107,14 @@ class SqliteStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._conn: sqlite3.Connection | None = None
+        self.lock = threading.RLock()
 
     def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         self._conn = conn
 
     def close(self) -> None:
@@ -123,7 +130,20 @@ class SqliteStore:
 
     def ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
+        self._migrate_link_counters()
         self.conn.commit()
+
+    def _migrate_link_counters(self) -> None:
+        found = {row["name"] for row in self.conn.execute("PRAGMA table_info(link_counters)")}
+        wanted = {
+            "backlog_since": "ALTER TABLE link_counters ADD COLUMN backlog_since TEXT NOT NULL DEFAULT ''",
+            "breaker_state": "ALTER TABLE link_counters ADD COLUMN breaker_state TEXT NOT NULL DEFAULT '闭合'",
+            "breaker_since": "ALTER TABLE link_counters ADD COLUMN breaker_since TEXT NOT NULL DEFAULT ''",
+            "discarded": "ALTER TABLE link_counters ADD COLUMN discarded INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, ddl in wanted.items():
+            if name not in found:
+                self.conn.execute(ddl)
 
     def _count(self, table: str) -> int:
         allowed = {
@@ -190,6 +210,10 @@ class SqliteStore:
                         "holder_badge": "",
                         "last_seen": stamp,
                         "window_state": peer["phase"],
+                        "backlog_since": "",
+                        "breaker_state": "闭合",
+                        "breaker_since": "",
+                        "discarded": 0,
                     }
                 )
         self.conn.commit()
@@ -300,8 +324,9 @@ class SqliteStore:
             INSERT INTO link_counters (
                 common_addr, peer_name, expected_ns, unacked, last_nr, phase,
                 k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
-                holder_badge, last_seen, window_state
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                holder_badge, last_seen, window_state,
+                backlog_since, breaker_state, breaker_since, discarded
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(common_addr) DO UPDATE SET
                 peer_name = excluded.peer_name,
                 expected_ns = excluded.expected_ns,
@@ -317,7 +342,11 @@ class SqliteStore:
                 i_frames = excluded.i_frames,
                 holder_badge = excluded.holder_badge,
                 last_seen = excluded.last_seen,
-                window_state = excluded.window_state
+                window_state = excluded.window_state,
+                backlog_since = excluded.backlog_since,
+                breaker_state = excluded.breaker_state,
+                breaker_since = excluded.breaker_since,
+                discarded = excluded.discarded
             """,
             (
                 row["common_addr"],
@@ -336,6 +365,10 @@ class SqliteStore:
                 row["holder_badge"],
                 row["last_seen"],
                 row["window_state"],
+                row.get("backlog_since", ""),
+                row.get("breaker_state", "闭合"),
+                row.get("breaker_since", ""),
+                row.get("discarded", 0),
             ),
         )
 

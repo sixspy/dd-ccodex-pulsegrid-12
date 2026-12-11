@@ -26,8 +26,10 @@ createApp({
     const selected = ref("");
     const clock = ref("");
     const error = ref("");
+    const notice = ref("");
     const busy = ref(false);
     let timer = 0;
+    let poll = 0;
 
     const signedIn = computed(() => Boolean(token.value && me.value));
     const selectedBay = computed(() => {
@@ -49,6 +51,31 @@ createApp({
       if (!found) return "未选间隔时，启动帧记到链路广播";
       return `当前公共地址 ${found.station.common_addr} · ${found.station.link_phase}`;
     });
+    const globalLight = computed(() => {
+      const lights = links.value.map((row) => row.light || "灰");
+      if (lights.includes("红")) return "红";
+      if (lights.includes("绿")) return "绿";
+      return "灰";
+    });
+
+    function dotClass(light) {
+      if (light === "绿") return "green";
+      if (light === "红") return "red";
+      return "grey";
+    }
+
+    function frameClass(frame) {
+      if (frame.disposition === "quarantine" || frame.disposition === "dropped") return "bad";
+      if (frame.disposition === "link") return "linkish";
+      return "ok";
+    }
+
+    function frameLabel(frame) {
+      if (frame.disposition === "ledger") return "入册";
+      if (frame.disposition === "link") return "链路";
+      if (frame.disposition === "dropped") return "熔断丢弃";
+      return "隔离";
+    }
 
     function tick() {
       const now = new Date();
@@ -145,6 +172,7 @@ createApp({
 
     async function ingest() {
       error.value = "";
+      notice.value = "";
       busy.value = true;
       try {
         const result = await api("/api/stream/ingest", {
@@ -156,6 +184,9 @@ createApp({
           }),
         });
         frames.value = result.frames || [];
+        if (result.dropped_rows > 0) {
+          notice.value = `本批熔断丢弃 ${result.dropped_rows} 帧 · 积压窗超时`;
+        }
         await refresh();
       } catch (err) {
         error.value = err.message || "入册失败";
@@ -183,6 +214,9 @@ createApp({
     onMounted(async () => {
       tick();
       timer = setInterval(tick, 1000);
+      poll = setInterval(() => {
+        if (signedIn.value) refresh().catch(() => {});
+      }, 5000);
       if (!token.value) return;
       try {
         me.value = await api("/api/gate/me");
@@ -191,12 +225,16 @@ createApp({
         error.value = err.message || "";
       }
     });
-    onBeforeUnmount(() => clearInterval(timer));
+    onBeforeUnmount(() => {
+      clearInterval(timer);
+      clearInterval(poll);
+    });
 
     return {
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
-      batchNo, hexBody, note, selected, clock, error, busy, signedIn,
-      visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      batchNo, hexBody, note, selected, clock, error, notice, busy, signedIn,
+      visibleTelemetry, visibleQuarantine, linkHint, selectedBay, globalLight,
+      dotClass, frameClass, frameLabel,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
     };
   },
@@ -218,6 +256,7 @@ createApp({
           <span>{{ me.display }} · {{ me.shift_name }} · {{ me.bay_scope }} · {{ clock }}</span>
         </div>
         <div class="pills">
+          <span class="pill"><i class="dot" :class="dotClass(globalLight)"></i>齐套 {{ globalLight }}</span>
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
@@ -227,7 +266,7 @@ createApp({
       <aside class="bay">
         <h2>间隔树</h2>
         <div v-for="station in stations" :key="station.code">
-          <div class="tree-station">{{ station.name }} · 公共地址 {{ station.common_addr }} · {{ station.link_phase }}</div>
+          <div class="tree-station"><i class="dot" :class="dotClass(station.light)"></i>{{ station.name }} · 公共地址 {{ station.common_addr }} · {{ station.link_phase }}</div>
           <div v-for="bay in station.bays" :key="bay.code" class="tree-bay" :class="{active: selected===bay.code}" @click="chooseBay(station, bay)">
             {{ bay.name }} · {{ bay.voltage_kv }}kV
             <div v-for="point in bay.points" :key="point.ioa" class="tree-point">{{ point.ioa }} {{ point.name }}</div>
@@ -236,7 +275,7 @@ createApp({
       </aside>
       <section class="center">
         <div class="pane">
-          <h2>字节入流</h2>
+          <h2>帧入册台</h2>
           <div class="form">
             <div class="rowline">
               <input class="grow" v-model="batchNo" placeholder="批次号"/>
@@ -250,6 +289,7 @@ createApp({
               <button class="primary" :disabled="busy" @click="ingest">入册</button>
             </div>
             <div class="error">{{ error }}</div>
+            <div class="notice">{{ notice }}</div>
             <div class="muted">最近入箱 {{ inbox.length }} 批</div>
             <div v-for="row in inbox" :key="row.id" class="tree-point">{{ row.batch_no }} · {{ row.frame_count }} 帧 · {{ row.note }}</div>
           </div>
@@ -259,8 +299,8 @@ createApp({
           <div class="decode">
             <div v-if="!frames.length" class="empty">预览或入册后，帧裁决显示在这里。</div>
             <article v-for="frame in frames" :key="frame.index" class="frame">
-              <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'link' ? 'linkish' : 'ok')">
-                #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : '隔离') }}
+              <div :class="frameClass(frame)">
+                #{{ frame.index }} {{ frame.kind }} · {{ frameLabel(frame) }}
               </div>
               <div>{{ frame.summary }}</div>
               <div class="muted" v-if="frame.type_name">{{ frame.type_name }} · {{ frame.cot_name }} · IOA {{ frame.ioa }}</div>
@@ -302,15 +342,19 @@ createApp({
           <div v-if="!visibleQuarantine.length" class="empty">隔离廊是空的。</div>
         </div>
         <div class="dock-col">
-          <h2>链路窗</h2>
+          <h2>链路窗 · 积压监控</h2>
           <table>
-            <thead><tr><th>对端</th><th>相位</th><th>待收</th><th>积压</th></tr></thead>
+            <thead><tr><th>对端</th><th>相位</th><th>待收</th><th>积压</th><th>挂账/时限</th><th>熔断</th><th>丢弃</th><th>齐套</th></tr></thead>
             <tbody>
               <tr v-for="row in links" :key="row.common_addr">
                 <td>{{ row.peer_name }}</td>
                 <td>{{ row.phase }}</td>
                 <td>{{ row.expected_ns }}</td>
-                <td>{{ row.unacked }}</td>
+                <td :class="{bad: row.backlog_timed_out}">{{ row.unacked }}<span v-if="row.backlog_timed_out" class="chip">超时</span></td>
+                <td>{{ row.backlog_age_s === null ? "—" : row.backlog_age_s + "s" }} / {{ row.backlog_limit_s }}s</td>
+                <td :class="{bad: row.breaker_state === '熔断'}">{{ row.breaker_state }}</td>
+                <td>{{ row.discarded }}</td>
+                <td><i class="dot" :class="dotClass(row.light)"></i>{{ row.light }}</td>
               </tr>
             </tbody>
           </table>

@@ -36,6 +36,15 @@ class Settings:
     hmac_secret: bytes
     token_ttl: int
     demo: bool
+    backlog_timeout_s: int
+
+
+def _as_timeout(name: str, default: int) -> int:
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
 
 
 def load_settings() -> Settings:
@@ -55,4 +64,5 @@ def load_settings() -> Settings:
         hmac_secret=_read_secret(hmac_path, env_key),
         token_ttl=ttl,
         demo=_as_bool("PULSEGRID_DEMO", "1"),
+        backlog_timeout_s=_as_timeout("PULSEGRID_BACKLOG_TIMEOUT_S", 300),
     )

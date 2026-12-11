@@ -1,4 +1,8 @@
-"""接收序列与未确认积压窗口。模 32768，k 帧未见到 S 则不再收 I。"""
+"""接收序列与未确认积压窗口。模 32768，k 帧未见到 S 则不再收 I。
+
+积压窗带当班时限：未确认 I 帧从 0 变正的那一刻开始计时，S 帧或 STOPDT
+把积压清空才停表。积压挂账超过时限即判积压窗超时，由调度管道硬熔断。
+"""
 
 from __future__ import annotations
 
@@ -8,8 +12,38 @@ from datetime import datetime, timezone
 MOD = 32768
 
 
-def _stamp() -> str:
+def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_stamp(text: str) -> datetime | None:
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def backlog_timed_out(unacked: int, backlog_since: str, now: datetime, limit_s: int) -> bool:
+    """未确认积压挂账超过当班时限即超时。积压为零不算超时。"""
+    if unacked <= 0 or limit_s <= 0:
+        return False
+    started = parse_stamp(backlog_since)
+    if started is None:
+        return False
+    return (now - started).total_seconds() >= limit_s
+
+
+def backlog_age_s(backlog_since: str, now: datetime) -> float | None:
+    started = parse_stamp(backlog_since)
+    if started is None:
+        return None
+    return max(0.0, (now - started).total_seconds())
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass
@@ -20,13 +54,30 @@ class WindowDecision:
 
 
 class SeqWindow:
-    def __init__(self, expected_ns: int, unacked: int, last_nr: int, phase: str, k_max: int = 12, w_max: int = 8):
+    def __init__(
+        self,
+        expected_ns: int,
+        unacked: int,
+        last_nr: int,
+        phase: str,
+        k_max: int = 12,
+        w_max: int = 8,
+        backlog_since: str = "",
+    ):
         self.expected_ns = expected_ns % MOD
         self.unacked = unacked
         self.last_nr = last_nr % MOD
         self.phase = phase or "传输中"
         self.k_max = k_max
         self.w_max = w_max
+        self.backlog_since = backlog_since
+
+    def _open_backlog(self) -> None:
+        if self.unacked == 1 and not self.backlog_since:
+            self.backlog_since = utc_stamp()
+
+    def _close_backlog(self) -> None:
+        self.backlog_since = ""
 
     def observe_i(self, ns: int, nr: int) -> WindowDecision:
         if self.phase == "停传":
@@ -42,11 +93,13 @@ class SeqWindow:
         self.expected_ns = (got + 1) % MOD
         self.last_nr = nr % MOD
         self.unacked += 1
+        self._open_backlog()
         return WindowDecision(True, "", "")
 
     def observe_s(self, nr: int) -> WindowDecision:
         self.last_nr = nr % MOD
         self.unacked = 0
+        self._close_backlog()
         return WindowDecision(True, "", "")
 
     def observe_u(self, uname: str) -> WindowDecision:
@@ -55,7 +108,11 @@ class SeqWindow:
         elif uname in {"STOPDT_ACT", "STOPDT_CON"}:
             self.phase = "停传"
             self.unacked = 0
+            self._close_backlog()
         return WindowDecision(True, "", "")
+
+    def timed_out(self, now: datetime, limit_s: int) -> bool:
+        return backlog_timed_out(self.unacked, self.backlog_since, now, limit_s)
 
     def snapshot(self) -> dict:
         return {
@@ -65,6 +122,7 @@ class SeqWindow:
             "phase": self.phase,
             "k_max": self.k_max,
             "w_max": self.w_max,
+            "backlog_since": self.backlog_since,
         }
 
 
@@ -80,11 +138,36 @@ class PeerSlot:
     i_frames: int = 0
     holder: str = ""
     last_seen: str = ""
+    breaker_open: bool = False
+    breaker_since: str = ""
+    discarded: int = 0
     dirty: bool = False
 
     def _touch(self) -> None:
-        self.last_seen = _stamp()
+        self.last_seen = utc_stamp()
         self.dirty = True
+
+    def trip_breaker(self, stamp: str | None = None) -> None:
+        if self.breaker_open:
+            return
+        self.breaker_open = True
+        self.breaker_since = stamp or utc_stamp()
+        self._touch()
+
+    def reset_breaker(self) -> None:
+        if not self.breaker_open:
+            return
+        self.breaker_open = False
+        self.breaker_since = ""
+        self._touch()
+
+    def note_discarded(self) -> None:
+        self.discarded += 1
+        self._touch()
+
+    def _drain_check(self) -> None:
+        if self.window.unacked == 0:
+            self.reset_breaker()
 
     def accept_i(self, ns: int, nr: int, badge: str) -> WindowDecision:
         if self.holder and badge and self.holder != badge and self.window.unacked > 0:
@@ -101,6 +184,7 @@ class PeerSlot:
     def note_s(self, nr: int) -> WindowDecision:
         decision = self.window.observe_s(nr)
         self.s_frames += 1
+        self._drain_check()
         self._touch()
         return decision
 
@@ -112,6 +196,7 @@ class PeerSlot:
             self.u_stopdt += 1
         elif uname.startswith("TESTFR"):
             self.u_testfr += 1
+        self._drain_check()
         self._touch()
         return decision
 
@@ -133,7 +218,11 @@ class PeerSlot:
             "i_frames": self.i_frames,
             "holder_badge": self.holder,
             "last_seen": self.last_seen,
-            "window_state": snap["phase"],
+            "window_state": "积压超时熔断" if self.breaker_open else snap["phase"],
+            "backlog_since": snap["backlog_since"],
+            "breaker_state": "熔断" if self.breaker_open else "闭合",
+            "breaker_since": self.breaker_since,
+            "discarded": self.discarded,
         }
 
     @classmethod
@@ -145,6 +234,7 @@ class PeerSlot:
             phase=str(row["phase"]),
             k_max=int(row["k_max"]),
             w_max=int(row["w_max"]),
+            backlog_since=str(row.get("backlog_since") or ""),
         )
         return cls(
             common_addr=int(row["common_addr"]),
@@ -157,6 +247,9 @@ class PeerSlot:
             i_frames=int(row["i_frames"]),
             holder=str(row["holder_badge"] or ""),
             last_seen=str(row["last_seen"] or ""),
+            breaker_open=str(row.get("breaker_state") or "闭合") == "熔断",
+            breaker_since=str(row.get("breaker_since") or ""),
+            discarded=int(row.get("discarded") or 0),
         )
 
     @classmethod
