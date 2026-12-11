@@ -8,6 +8,12 @@ function readDetail(payload) {
   return "请求格式不对";
 }
 
+function ageText(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds < 60) return `${Math.round(seconds)}秒`;
+  return `${(seconds / 60).toFixed(1)}分`;
+}
+
 createApp({
   setup() {
     const token = ref(sessionStorage.getItem("pulsegrid.token") || "");
@@ -27,9 +33,13 @@ createApp({
     const clock = ref("");
     const error = ref("");
     const busy = ref(false);
+    // PG-BACK-12：齐套灯 + 积压监控板 + 链路相位条的唯一状态来源。
+    const suite = ref({ lamp: "green", lamp_text: "齐套", suite_ok: true, rows: [], counts: {}, path: null, headline: "" });
     let timer = 0;
+    let pollTimer = 0;
 
     const signedIn = computed(() => Boolean(token.value && me.value));
+    const boardRows = computed(() => (suite.value && suite.value.rows) || []);
     const selectedBay = computed(() => {
       for (const station of stations.value) {
         for (const bay of station.bays) {
@@ -49,6 +59,32 @@ createApp({
       if (!found) return "未选间隔时，启动帧记到链路广播";
       return `当前公共地址 ${found.station.common_addr} · ${found.station.link_phase}`;
     });
+
+    function phaseSegments(row) {
+      const defs = [
+        { key: "start", label: "启动" },
+        { key: "data", label: row.phase === "停传" ? "停传" : "传输中" },
+        { key: "backlog", label: "积压" },
+        { key: "timeout", label: "超时" },
+      ];
+      return defs.map((seg, i) => {
+        let cls = "phase-seg";
+        if (row.timed_out) {
+          cls += " on";
+          if (i === 2) cls += " warn";
+          if (i === 3) cls += " hot";
+        } else if (row.window_full || row.unacked >= row.k_max) {
+          if (i <= 2) cls += " on";
+          if (i === 2) cls += " warn";
+        } else if (row.phase === "停传") {
+          if (i === 0) cls += " on";
+          if (i === 1) cls += " stop";
+        } else if (i <= 1) {
+          cls += " on";
+        }
+        return { key: seg.key, label: seg.label, cls };
+      });
+    }
 
     function tick() {
       const now = new Date();
@@ -88,6 +124,15 @@ createApp({
       links.value = board.rows || [];
     }
 
+    async function refreshSuite() {
+      if (!token.value) return;
+      try {
+        suite.value = await api("/api/ledger/suite");
+      } catch (err) {
+        // 轮询失败不打断值班操作；401 已由 api() 触发交班。
+      }
+    }
+
     async function enter() {
       error.value = "";
       busy.value = true;
@@ -99,7 +144,7 @@ createApp({
         token.value = session.token;
         sessionStorage.setItem("pulsegrid.token", session.token);
         me.value = await api("/api/gate/me");
-        await refresh();
+        await Promise.all([refresh(), refreshSuite()]);
       } catch (err) {
         error.value = err.message || "登录失败";
       } finally {
@@ -156,9 +201,43 @@ createApp({
           }),
         });
         frames.value = result.frames || [];
-        await refresh();
+        await Promise.all([refresh(), refreshSuite()]);
       } catch (err) {
         error.value = err.message || "入册失败";
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function armScenario() {
+      error.value = "";
+      busy.value = true;
+      try {
+        const data = await api("/api/ledger/backlog/scenario", {
+          method: "POST",
+          body: JSON.stringify({ scenario: "PG-BACK-12", common_addr: 11 }),
+        });
+        suite.value = data;
+        await refresh();
+      } catch (err) {
+        error.value = err.message || "场景注入失败";
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function clearBacklog(commonAddr) {
+      error.value = "";
+      busy.value = true;
+      try {
+        const data = await api("/api/ledger/backlog/clear", {
+          method: "POST",
+          body: JSON.stringify({ common_addr: commonAddr }),
+        });
+        suite.value = data;
+        await Promise.all([refresh(), refreshSuite()]);
+      } catch (err) {
+        error.value = err.message || "清积压失败";
       } finally {
         busy.value = false;
       }
@@ -183,28 +262,40 @@ createApp({
     onMounted(async () => {
       tick();
       timer = setInterval(tick, 1000);
+      pollTimer = setInterval(() => {
+        if (!token.value) return;
+        refreshSuite();
+        refresh().catch(() => {});
+      }, 3000);
       if (!token.value) return;
       try {
         me.value = await api("/api/gate/me");
-        await refresh();
+        await Promise.all([refresh(), refreshSuite()]);
       } catch (err) {
         error.value = err.message || "";
       }
     });
-    onBeforeUnmount(() => clearInterval(timer));
+    onBeforeUnmount(() => {
+      clearInterval(timer);
+      clearInterval(pollTimer);
+    });
 
     return {
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
       batchNo, hexBody, note, selected, clock, error, busy, signedIn,
+      suite, boardRows,
       visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      ageText, phaseSegments,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
+      armScenario, clearBacklog,
     };
   },
   template: `
     <div v-if="!signedIn" class="login-layer">
       <form class="login-card" @submit.prevent="enter">
+        <div class="login-bar-tag">登录条 · 工牌进入当班</div>
         <h1>脉冲网远动调度台</h1>
-        <p>IEC 60870-5-104 · 工牌进入当班</p>
+        <p>IEC 60870-5-104 · 积压窗超时禁假绿齐套（PG-BACK-12 · 乙口径）</p>
         <label>工牌<input v-model="badge" autocomplete="username"/></label>
         <label>口令<input v-model="pin" type="password" autocomplete="current-password"/></label>
         <button class="primary" :disabled="busy">进入调度台</button>
@@ -217,13 +308,76 @@ createApp({
           <strong>脉冲网远动调度台</strong>
           <span>{{ me.display }} · {{ me.shift_name }} · {{ me.bay_scope }} · {{ clock }}</span>
         </div>
-        <div class="pills">
-          <span class="pill">遥测 {{ telemetry.length }}</span>
-          <span class="pill">隔离 {{ quarantine.length }}</span>
-          <span class="pill">链路 {{ links.length }}</span>
+        <div class="header-right">
+          <div class="lamp-chip" :class="suite.lamp">
+            <span class="lamp-bulb"></span>
+            <span>齐套灯 · {{ suite.lamp_text }}</span>
+          </div>
+          <span class="login-strip">登录条 {{ me.badge }}</span>
+          <div class="pills">
+            <span class="pill">遥测 {{ telemetry.length }}</span>
+            <span class="pill">隔离 {{ quarantine.length }}</span>
+            <span class="pill">链路 {{ links.length }}</span>
+          </div>
+          <button @click="logout">交班</button>
         </div>
-        <button @click="logout">交班</button>
       </header>
+
+      <section class="suite-band">
+        <div class="suite-card lamp-card" :class="suite.lamp">
+          <h2>齐套状态灯</h2>
+          <div class="lamp-main">
+            <span class="lamp-bulb big" :class="suite.lamp"></span>
+            <div class="lamp-words">
+              <div class="lamp-state" :class="suite.lamp">{{ suite.lamp === 'green' ? '齐套 · 绿灯' : '齐套熄灭 · 红灯告警' }}</div>
+              <div class="muted">{{ suite.headline }}</div>
+            </div>
+          </div>
+          <div class="lamp-policy">
+            <span class="tag" :class="suite.lamp">{{ suite.lamp_text }}</span>
+            <span class="muted">选定口径：{{ (suite.path && suite.path.selected_path) || '乙' }} · {{ (suite.path && suite.path.name) || '隔离廊口径' }} · 时限 {{ suite.timeout_seconds || 120 }}s</span>
+          </div>
+        </div>
+
+        <div class="suite-card phase-card">
+          <h2>链路相位条</h2>
+          <div v-for="row in boardRows" :key="'phase-' + row.common_addr" class="phase-row">
+            <div class="phase-name">{{ row.peer_name }}<span class="muted"> CA{{ row.common_addr }}</span></div>
+            <div class="phase-bar">
+              <span v-for="seg in phaseSegments(row)" :key="seg.key" class="phase-seg" :class="seg.cls">{{ seg.label }}</span>
+            </div>
+            <div class="phase-sub">{{ row.phase }} · 待收NS {{ row.expected_ns }} · 积压 {{ row.unacked }}/{{ row.k_max }} · 最老等待 {{ ageText(row.age_seconds) }}</div>
+          </div>
+          <div v-if="!boardRows.length" class="empty">链路相位加载中…</div>
+        </div>
+
+        <div class="suite-card board-card">
+          <h2>
+            <span>积压监控板</span>
+            <button class="mini" :disabled="busy" @click="armScenario">注入现场场景 PG-BACK-12</button>
+          </h2>
+          <table class="backlog-table">
+            <thead><tr><th>链路</th><th>积压/k</th><th>最老/时限</th><th>监控判定</th><th>处置</th></tr></thead>
+            <tbody>
+              <tr v-for="row in boardRows" :key="'backlog-' + row.common_addr" :class="{ alarm: row.timed_out }">
+                <td>{{ row.peer_name }}<div class="muted">CA{{ row.common_addr }}</div></td>
+                <td>{{ row.unacked }}/{{ row.k_max }}<div class="muted">改道 {{ row.diverted_frames }}</div></td>
+                <td>{{ ageText(row.age_seconds) }}<div class="muted">限 {{ row.timeout_seconds }}s</div></td>
+                <td>
+                  <span class="health-badge" :class="row.health_code">{{ row.health_text }}</span>
+                  <div class="muted" v-if="row.timed_out">{{ row.board_label }}</div>
+                </td>
+                <td>
+                  <button v-if="row.can_clear" class="mini danger" :disabled="busy" @click="clearBacklog(row.common_addr)">清积压</button>
+                  <span v-else class="muted">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="error">{{ error }}</div>
+        </div>
+      </section>
+
       <aside class="bay">
         <h2>间隔树</h2>
         <div v-for="station in stations" :key="station.code">
@@ -236,7 +390,7 @@ createApp({
       </aside>
       <section class="center">
         <div class="pane">
-          <h2>字节入流</h2>
+          <h2>帧入册台 <span class="h2-sub">字节入流 · 切帧 · 预览 · 入册</span></h2>
           <div class="form">
             <div class="rowline">
               <input class="grow" v-model="batchNo" placeholder="批次号"/>

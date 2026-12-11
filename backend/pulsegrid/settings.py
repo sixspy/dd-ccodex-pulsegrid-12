@@ -36,6 +36,7 @@ class Settings:
     hmac_secret: bytes
     token_ttl: int
     demo: bool
+    backlog_timeout_seconds: int
 
 
 def load_settings() -> Settings:
@@ -48,6 +49,11 @@ def load_settings() -> Settings:
         ttl = max(300, int(ttl_raw))
     except ValueError:
         ttl = 43200
+    timeout_raw = os.environ.get("PULSEGRID_BACKLOG_TIMEOUT_SECONDS", "120").strip()
+    try:
+        backlog_timeout = max(1, int(timeout_raw))
+    except ValueError:
+        backlog_timeout = 120
     return Settings(
         root=ROOT,
         db_path=db_path,
@@ -55,4 +61,5 @@ def load_settings() -> Settings:
         hmac_secret=_read_secret(hmac_path, env_key),
         token_ttl=ttl,
         demo=_as_bool("PULSEGRID_DEMO", "1"),
+        backlog_timeout_seconds=backlog_timeout,
     )
